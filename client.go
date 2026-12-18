@@ -5,6 +5,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -16,6 +17,16 @@ const DefaultAPIHostname = "api.github.com"
 type Caller interface {
 	RequestWithContext(context.Context, string, string, io.Reader) (*http.Response, error)
 }
+
+// HeaderCaller is a Caller that sends a request with headers of the
+// caller's own, replacing the ones it sends by default.
+type HeaderCaller interface {
+	RequestWithHeaders(context.Context, string, string, http.Header, io.Reader) (*http.Response, error)
+}
+
+// ErrHeadersUnsupported is what CallWithHeaders answers when the client's
+// caller cannot send headers.
+var ErrHeadersUnsupported = errors.New("the client's caller cannot send request headers")
 
 // NewClient creates a new client. It can take any number of optional functions
 func NewClient(optFns ...fnOpt) (*Client, error) {
@@ -73,4 +84,17 @@ func (c *Client) TokenScopes() ([]string, error) {
 
 func (c *Client) Call(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
 	return c.caller.RequestWithContext(ctx, method, path, body)
+}
+
+// CallWithHeaders is Call with headers of the caller's own, which replace
+// the ones the client sends by default. It is how a release asset is
+// downloaded: its API URL answers the asset's bytes to
+// "Accept: application/octet-stream" and its description otherwise, and
+// is the only URL of an asset in a private repository a token opens.
+func (c *Client) CallWithHeaders(ctx context.Context, method, path string, headers http.Header, body io.Reader) (*http.Response, error) {
+	hc, ok := c.caller.(HeaderCaller)
+	if !ok {
+		return nil, ErrHeadersUnsupported
+	}
+	return hc.RequestWithHeaders(ctx, method, path, headers, body)
 }

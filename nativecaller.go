@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,7 +41,7 @@ func NewNativeHTTPCaller(opts *Options) (*NativeHTTPCaller, error) {
 	if retryWait <= 0 {
 		retryWait = DefaultRetryWait
 	}
-	plain := &http.Client{Timeout: timeout}
+	plain := &http.Client{Timeout: timeout, CheckRedirect: leaveRedirects}
 	client := plain
 	if opts.Token != "" {
 		// oauth2 builds its transport over the client it finds in the context.
@@ -49,6 +50,7 @@ func NewNativeHTTPCaller(opts *Options) (*NativeHTTPCaller, error) {
 			&oauth2.Token{AccessToken: opts.Token},
 		))
 		client.Timeout = timeout
+		client.CheckRedirect = leaveRedirects
 	}
 	host := defaultHostname
 	if opts.Host != "" {
@@ -61,6 +63,15 @@ func NewNativeHTTPCaller(opts *Options) (*NativeHTTPCaller, error) {
 		retries:   opts.Retries,
 		retryWait: retryWait,
 	}, nil
+}
+
+// leaveRedirects keeps Go's HTTP client from following a redirect itself:
+// the authenticated client puts the token on every request it sends, so a
+// redirect it followed would carry the token to whatever host it names.
+// The caller follows it (RequestWithHeaders), and without the token when
+// it leaves the API host.
+func leaveRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // NativeHTTPCaller sends requests to the GitHub API with Go's HTTP client.
@@ -84,6 +95,17 @@ const maxRetryWait = time.Minute
 // when it leaves the API host, as GitHub does for release assets.
 func (nc *NativeHTTPCaller) RequestWithContext(
 	ctx context.Context, method string, endpoint string, r io.Reader,
+) (*http.Response, error) {
+	return nc.RequestWithHeaders(ctx, method, endpoint, nil, r)
+}
+
+// RequestWithHeaders is RequestWithContext with headers of the caller's
+// own, which replace the ones the caller sends by default: GitHub answers
+// some endpoints by what is accepted, and a release asset is served as
+// its bytes only to "Accept: application/octet-stream". The headers go
+// with the request where a redirect takes it.
+func (nc *NativeHTTPCaller) RequestWithHeaders(
+	ctx context.Context, method string, endpoint string, headers http.Header, r io.Reader,
 ) (*http.Response, error) {
 	var sendWithoutAuth bool
 	hostname := nc.Hostname
@@ -115,8 +137,11 @@ func (nc *NativeHTTPCaller) RequestWithContext(
 		if err != nil {
 			return nil, fmt.Errorf("creating request: %w", err)
 		}
-		req.Header.Add("Accept", "application/vnd.github+json")
-		req.Header.Add("X-Github-Api-Version", apiVersion)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-Github-Api-Version", apiVersion)
+		for name, values := range headers {
+			req.Header[http.CanonicalHeaderKey(name)] = slices.Clone(values)
+		}
 		resp, err = client.Do(req)
 		if err == nil && !retryableStatus(resp.StatusCode) {
 			break
@@ -151,10 +176,11 @@ func (nc *NativeHTTPCaller) RequestWithContext(
 
 	if resp.StatusCode == http.StatusFound {
 		location := resp.Header.Get("Location")
+		resp.Body.Close() //nolint:errcheck,gosec // a redirect's body says nothing
 		if location == "" {
 			return nil, fmt.Errorf("got a 302 redirect but no location URL")
 		}
-		return nc.RequestWithContext(ctx, method, location, r)
+		return nc.RequestWithHeaders(ctx, method, location, headers, r)
 	}
 	return resp, nil
 }
