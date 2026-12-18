@@ -278,3 +278,76 @@ func TestCallWithHeaders(t *testing.T) {
 	_, err = c.CallWithHeaders(t.Context(), http.MethodGet, "x", http.Header{}, nil) //nolint:bodyclose // no response
 	require.ErrorIs(t, err, ErrHeadersUnsupported)
 }
+
+// Every redirect is followed by the caller, since its clients follow
+// none: a repository that moved answers 301 and a 307 repeats the
+// request. A chain that does not end is given up on.
+func TestNCFollowsRedirects(t *testing.T) {
+	t.Parallel()
+	var asked []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/repos/old/name":
+			w.Header().Set("Location", "/repositories/42")
+			w.WriteHeader(http.StatusMovedPermanently)
+		case "/repositories/42":
+			w.Header().Set("Location", "next")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case "/loop":
+			w.Header().Set("Location", "/loop")
+			w.WriteHeader(http.StatusFound)
+		case "/post":
+			w.Header().Set("Location", "/repositories/next")
+			w.WriteHeader(http.StatusSeeOther)
+		default:
+			w.Write([]byte("{}")) //nolint:errcheck,gosec
+		}
+	}))
+	defer srv.Close()
+	nc := testCallerWithPort(t, srv, time.Second, 0)
+	nc.client.CheckRedirect = leaveRedirects
+
+	res, err := nc.RequestWithContext(t.Context(), http.MethodGet, "repos/old/name", nil)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.Equal(t, []string{"GET /repos/old/name", "GET /repositories/42", "GET /repositories/next"}, asked)
+
+	// A 303 to a request with a body is followed with a GET.
+	asked = nil
+	res, err = nc.RequestWithContext(t.Context(), http.MethodPost, "post", strings.NewReader("{}"))
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	require.Equal(t, []string{"POST /post", "GET /repositories/next"}, asked)
+
+	asked = nil
+	_, err = nc.RequestWithContext(t.Context(), http.MethodGet, "loop", nil) //nolint:bodyclose // no response
+	require.ErrorContains(t, err, "redirects")
+	require.Len(t, asked, maxRedirects+1)
+}
+
+func TestRedirected(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		status  int
+		method  string
+		hasBody bool
+		next    string
+		follow  bool
+	}{
+		{http.StatusOK, http.MethodGet, false, "", false},
+		{http.StatusNotModified, http.MethodGet, false, "", false},
+		{http.StatusMovedPermanently, http.MethodGet, false, http.MethodGet, true},
+		{http.StatusFound, http.MethodHead, false, http.MethodHead, true},
+		{http.StatusSeeOther, http.MethodPost, true, http.MethodGet, true},
+		{http.StatusTemporaryRedirect, http.MethodGet, false, http.MethodGet, true},
+		{http.StatusPermanentRedirect, http.MethodPost, true, http.MethodPost, false},
+	} {
+		next, follow := redirected(tc.status, tc.method, tc.hasBody)
+		require.Equal(t, tc.follow, follow, "%d %s", tc.status, tc.method)
+		if follow {
+			require.Equal(t, tc.next, next, "%d %s", tc.status, tc.method)
+		}
+	}
+}

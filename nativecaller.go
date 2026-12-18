@@ -107,6 +107,19 @@ func (nc *NativeHTTPCaller) RequestWithContext(
 func (nc *NativeHTTPCaller) RequestWithHeaders(
 	ctx context.Context, method string, endpoint string, headers http.Header, r io.Reader,
 ) (*http.Response, error) {
+	return nc.request(ctx, method, endpoint, headers, r, 0)
+}
+
+// maxRedirects is how many redirects in a row are followed.
+const maxRedirects = 10
+
+// request sends a request, following the redirects it is answered with:
+// the clients are told to leave them (leaveRedirects), so every one is
+// followed here. GitHub redirects for more than assets: a repository that
+// was renamed or moved answers 301, and its API a 307.
+func (nc *NativeHTTPCaller) request(
+	ctx context.Context, method string, endpoint string, headers http.Header, r io.Reader, redirects int,
+) (*http.Response, error) {
 	var sendWithoutAuth bool
 	hostname := nc.Hostname
 	if strings.HasPrefix(endpoint, "https://") || strings.HasPrefix(endpoint, "http://") {
@@ -174,15 +187,48 @@ func (nc *NativeHTTPCaller) RequestWithHeaders(
 		return resp, fmt.Errorf("HTTP Error %d sending request", resp.StatusCode)
 	}
 
-	if resp.StatusCode == http.StatusFound {
-		location := resp.Header.Get("Location")
-		resp.Body.Close() //nolint:errcheck,gosec // a redirect's body says nothing
-		if location == "" {
-			return nil, fmt.Errorf("got a 302 redirect but no location URL")
-		}
-		return nc.RequestWithHeaders(ctx, method, location, headers, r)
+	next, follow := redirected(resp.StatusCode, method, r != nil)
+	if !follow {
+		return resp, nil
 	}
-	return resp, nil
+	location := resp.Header.Get("Location")
+	resp.Body.Close() //nolint:errcheck,gosec // a redirect's body says nothing
+	if location == "" {
+		return nil, fmt.Errorf("got a %d redirect but no location URL", resp.StatusCode)
+	}
+	if redirects >= maxRedirects {
+		return nil, fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	// A location may be relative to where the request went.
+	target, err := url.Parse(location)
+	if err != nil {
+		return nil, fmt.Errorf("parsing redirect URL: %w", err)
+	}
+	if base, err := url.Parse(urlString); err == nil {
+		target = base.ResolveReference(target)
+	}
+	if next != method {
+		r = nil
+	}
+	return nc.request(ctx, next, target.String(), headers, r, redirects+1)
+}
+
+// redirected says whether a response is a redirect to follow and with
+// which method, as an HTTP client does it: 301, 302 and 303 are followed
+// with a GET (a HEAD stays one) and no body; 307 and 308 repeat the
+// request, which cannot be done with a body that was already read.
+func redirected(status int, method string, hasBody bool) (string, bool) {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther:
+		if method == http.MethodGet || method == http.MethodHead {
+			return method, true
+		}
+		return http.MethodGet, true
+	case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return method, !hasBody
+	default:
+		return "", false
+	}
 }
 
 // retryableStatus reports whether a response status is worth another
